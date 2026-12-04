@@ -1,9 +1,14 @@
-"""Offline arm-only pose processing. Never called by the SONIC control loop."""
+"""Shared arm pose editing and offline export of simulated motion."""
 import json
 from pathlib import Path
 import mujoco
 import numpy as np
-from trajectory_tracking.collect import DEFAULT, DEPLOY, DT, ORDER
+from trajectory_tracking.paths import DEPLOY
+from trajectory_tracking.sonic_decoder import (
+    CONTROL_HZ, DEFAULT_JOINT_POS as DEFAULT, POLICY_TO_MUJOCO as ORDER,
+)
+
+DT = 1 / CONTROL_HZ
 
 # MuJoCo joint order: each arm is shoulder pitch/roll/yaw, elbow, wrist roll/pitch/yaw.
 ARM_JOINTS=np.arange(15,29)

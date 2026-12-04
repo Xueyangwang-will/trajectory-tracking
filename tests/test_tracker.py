@@ -1,6 +1,8 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 import numpy as np
-from trajectory_tracking.collect import PathTracker, PrecisionTracker, sample
+from trajectory_tracking.collect import DT, ORDER, PathTracker, PrecisionTracker, Sonic, sample
 from trajectory_tracking.arm_export import soften,DEFAULT,ARM_JOINTS,LIMITS,RETAIN
 from trajectory_tracking.generate_routes import resample,corner,hairpin
 
@@ -45,6 +47,14 @@ class TrackerTests(unittest.TestCase):
         self.assertLess(h,0)
         self.assertAlmostEqual(e,.35)
         self.assertAlmostEqual(np.linalg.norm(point-[.8,0]),0)
+
+    def test_skip_warmup_uses_the_normal_tracking_ramp_from_first_tick(self):
+        tracker = PrecisionTracker(skip_warmup=True)
+
+        speed, heading, mode, _, _, _, phase = tracker.command(0., tracker.path[0], np.pi)
+
+        self.assertEqual((speed, heading, mode, phase), (.20 * DT, 0., 1, 1))
+        self.assertAlmostEqual(tracker.command(DT, tracker.path[0], np.pi)[0], .40 * DT)
 
     def test_terminal_idle_is_latched(self):
         tracker=PathTracker()
@@ -103,6 +113,30 @@ class TrackerTests(unittest.TestCase):
         np.testing.assert_array_equal(raw,backup)
         np.testing.assert_array_equal(out[:,:22],raw[:,:22])
         self.assertTrue(np.all(abs(out[:,7+ARM_JOINTS]-DEFAULT[ARM_JOINTS])<=RETAIN*LIMITS+1e-12))
+
+    def test_encoder_uses_edited_arm_positions_and_velocities(self):
+        sonic = Sonic.__new__(Sonic)
+        sonic.plan = np.tile(np.r_[0, 0, .788740, 1, 0, 0, 0, DEFAULT], (18, 1))
+        sonic.plan[:, 7] += np.linspace(0, .2, 18)
+        sonic.plan[:, 7 + ARM_JOINTS[0]] += np.linspace(-1, 1, 18)
+        sonic.frame = 2
+        sonic.encoder = Mock()
+        sonic.encoder.run.return_value = [np.zeros((1, 64), dtype=np.float32)]
+        sonic.decoder_runner = Mock()
+        robot = SimpleNamespace(qpos=sonic.plan[0].copy(), qvel=np.zeros(35))
+        raw_plan = sonic.plan.copy()
+        edited_joints = soften(raw_plan)[:, 7:]
+        dq = np.diff(edited_joints, axis=0) / DT
+        dq = np.vstack([dq, dq[-1]])
+        indices = np.minimum(2 + 5 * np.arange(10), len(raw_plan) - 1)
+
+        _, _, _, reference, observation, _ = sonic.act(robot)
+
+        np.testing.assert_allclose(observation[4:294].reshape(10, 29), edited_joints[indices][:, ORDER])
+        np.testing.assert_allclose(observation[294:584].reshape(10, 29), dq[indices][:, ORDER])
+        np.testing.assert_array_equal(sonic.encoder.run.call_args.args[1]['obs_dict'][0], observation)
+        np.testing.assert_array_equal(reference, raw_plan[2])
+        np.testing.assert_array_equal(sonic.plan, raw_plan)
 
     def test_quaternion_sampling_handles_sign_and_endpoint(self):
         f=np.zeros((2,36));f[0,3]=1;f[1,3]=-1

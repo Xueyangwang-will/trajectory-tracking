@@ -6,7 +6,7 @@ import mujoco
 import numpy as np
 from scipy.ndimage import uniform_filter1d
 from trajectory_tracking.collect import ROOT, DEPLOY, DT, ORDER, session
-from trajectory_tracking.arm_export import export
+from trajectory_tracking.arm_export import export, soften
 
 
 def main():
@@ -24,6 +24,9 @@ def main():
     assert np.allclose(np.linalg.norm(z['qpos'][:,3:7],axis=1),1,atol=1e-5)
     assert np.allclose(z['token'],z['decoder_obs'][:,:64])
     config=json.loads((args.directory/'summary.json').read_text())
+    if config.get('encoder_arm_softening'):
+        reference = soften(z['reference_qpos'])[:, 7:][:, ORDER]
+        np.testing.assert_array_equal(z['encoder_obs'][:, 4:33], reference.astype(np.float32))
     if config.get('planner_mode')=='waypoints':
         active=z['planner_has_target'].astype(bool)
         assert active.any(), 'Waypoint mode must actually activate the ONNX waypoint flag'
@@ -47,7 +50,10 @@ def main():
     speed=np.linalg.norm(z['qvel'][:,:2],axis=1)
     smooth=uniform_filter1d(speed,50)
     along_command=np.sum(z['qvel'][:,:2]*np.c_[np.cos(z['command'][:,1]),np.sin(z['command'][:,1])],axis=1)
-    summary.update(validation='passed: 50 Hz, finite values, normalized quaternions, synchronized tokens, 21 encoder/decoder replay checks',
+    validation = 'passed: 50 Hz, finite values, normalized quaternions, synchronized tokens, 21 encoder/decoder replay checks'
+    if config.get('encoder_arm_softening'):
+        validation += ', edited reference positions match encoder inputs'
+    summary.update(validation=validation,
         settled_cross_track_rmse_m=float(np.sqrt(np.mean(z['cross_track_error'][mask]**2))) if mask.any() else None,
         settled_cruise_mean_speed_mps=float(speed[mask].mean()) if mask.any() else None,
         settled_along_path_speed_mps=float(np.gradient(z['progress'],DT)[mask].mean()) if mask.any() else None,

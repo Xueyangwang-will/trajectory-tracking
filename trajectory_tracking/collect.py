@@ -15,13 +15,14 @@ import numpy as np
 import onnxruntime as ort
 from scipy.spatial.transform import Rotation
 
+from trajectory_tracking.arm_export import soften
 from trajectory_tracking.paths import ROOT, DEPLOY
 from trajectory_tracking.sonic_decoder import (
-    SonicDecoder, RobotState, POLICY_TO_MUJOCO as ORDER,
+    CONTROL_HZ, SonicDecoder, RobotState, POLICY_TO_MUJOCO as ORDER,
     DEFAULT_JOINT_POS as DEFAULT, ARMATURE as ARM,
     EFFORT_FOR_ACTION_SCALE as EFFORT, ACTION_SCALE as SCALE, KP, KD,
 )
-DT = .02
+DT = 1 / CONTROL_HZ
 
 
 def rot(q):
@@ -124,9 +125,12 @@ class Sonic:
         self.calls+=1
 
     def act(self, data):
-        idx=np.minimum(self.frame+np.arange(10)*5,len(self.plan)-1)
-        refs=self.plan[idx]
-        velocities=np.diff(self.plan[:,7:],axis=0)/DT
+        # Edit the resampled reference once per encoder input. The planner
+        # keeps the original motion for its next context and crossfade.
+        encoder_plan = soften(self.plan)
+        idx=np.minimum(self.frame+np.arange(10)*5,len(encoder_plan)-1)
+        refs=encoder_plan[idx]
+        velocities=np.diff(encoder_plan[:,7:],axis=0)/DT
         velocities=np.vstack([velocities,velocities[-1]])
         q=rot(data.qpos[3:7])
         ori=(q.inv()*rot(refs[:,3:7])).as_matrix()[:,:,:2].reshape(-1)
@@ -144,7 +148,8 @@ class Sonic:
 
 
 class PathTracker:
-    def __init__(self,length=24.,amplitude=2.,lookahead=.8,speed=.6,arrival_radius=.18,path_xy=None):
+    def __init__(self,length=24.,amplitude=2.,lookahead=.8,speed=.6,arrival_radius=.18,path_xy=None,
+                 *,skip_warmup=False):
         x=np.linspace(0,length,6001)
         # One long smooth S: zero lateral slope at both ends, plus straight run-in/out.
         u=np.clip((x-2)/(length-4),0,1)
@@ -159,7 +164,8 @@ class PathTracker:
         self.speed=speed
         self.arrival_radius=arrival_radius
         self.last_s=0.
-        self.v=0.
+        self.warmup_duration = 0. if skip_warmup else 2.
+        self.v = 0.
         self.heading=0.
         self.idle_since=None
         self.arrived_since=None
@@ -204,13 +210,14 @@ class PathTracker:
         self.heading_error=float(np.arctan2(np.sin(self.goal_heading-actual_yaw),np.cos(self.goal_heading-actual_yaw)))
         desired=self.speed
         phase=1
-        if t<2:
+        warming_up = t < self.warmup_duration
+        if warming_up:
             desired=0;phase=0;heading=0
         elif distance<=1.2:
             if self.braking_since is None:self.braking_since=t
             desired=self.cosine_speed(distance)
             phase=2
-        if self.arrived_since is None and t>=2 and distance<=self.arrival_radius:
+        if self.arrived_since is None and not warming_up and distance<=self.arrival_radius:
             self.arrived_since=t
         if self.arrived_since is not None:
             # Position arrival is permanent. Never point back towards the goal.
@@ -280,13 +287,14 @@ def main():
     p.add_argument('--length',type=float,default=24)
     p.add_argument('--amplitude',type=float,default=2)
     p.add_argument('--offset',type=float,default=.35,help='Initial lateral offset, metres')
+    p.add_argument('--skip-warmup',action='store_true',help='Start normal path tracking on the first tick')
     args=p.parse_args()
     args.output.mkdir(parents=True,exist_ok=True)
     route=json.loads(args.path_file.read_text()) if args.path_file else None
     sonic=Sonic(seed=args.seed)
     tracker_class=PrecisionTracker if args.terminal_controller=='predictive' else PathTracker
     tracker=tracker_class(args.length,args.amplitude,arrival_radius=args.arrival_radius,
-                          path_xy=route['points'] if route else None)
+                          path_xy=route['points'] if route else None,skip_warmup=args.skip_warmup)
     model=mujoco.MjModel.from_xml_path(str(DEPLOY/'g1/scene_29dof.xml'))
     model.opt.timestep=.002
     data=mujoco.MjData(model)
@@ -347,9 +355,9 @@ def main():
                  braking_start_time_s=tracker.braking_since,goal_heading_rad=tracker.goal_heading,
                  braking_start_distance_m=1.2,braking_end_distance_m=.30,arrival_radius_m=tracker.arrival_radius,
                  heading_tolerance_deg=15,minimum_idle_hold_s=1.2,
-                 pure_sonic=True,speed_pi_enabled=False,
+                 pure_sonic=True,speed_pi_enabled=False,encoder_arm_softening=True,
                  planner_random_seed=args.seed,
-                 planner_mode=args.planner_mode,
+                 planner_mode=args.planner_mode,warmup_duration_s=tracker.warmup_duration,
                  trajectory_name=route['name'] if route else 'S-curve',
                  trajectory_id=route.get('id') if route else None,
                  trajectory_file=str(args.path_file.resolve()) if args.path_file else None,

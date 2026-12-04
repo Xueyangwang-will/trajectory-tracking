@@ -37,15 +37,15 @@ Speed commands go directly to the SONIC planner; no speed PI correction is activ
 in v2. A commanded 0.6 m/s does not imply an achieved speed of exactly 0.6 m/s;
 report GT along-path speed and horizontal speed magnitude separately.
 
-## Offline arm export
+## Arm motion editing
 
-`arm_export.py` runs after collection and is never called by the control loop.
-The natural-stand baseline is `DEFAULT` from upstream policy parameters: shoulder
-pitch 0.2, shoulder roll +0.2/-0.2, elbow 0.6, remaining arm joints zero (radians).
+The natural-stand baseline is `DEFAULT` from upstream policy parameters. In radians,
+the shoulder pitch is 0.2, shoulder roll is +0.2/-0.2, elbow is 0.6, and the remaining
+arm joints are zero.
 For each arm joint:
 
 ```python
-q_export = q_stand + 0.20 * clip(q_raw - q_stand, -limit, limit)
+q_edited = q_stand + 0.20 * clip(q_raw - q_stand, -limit, limit)
 ```
 
 Pre-scale limits, in radians:
@@ -56,14 +56,16 @@ Pre-scale limits, in radians:
 | Elbow | 0.50 |
 | Wrist roll / pitch / yaw | 0.25 / 0.20 / 0.20 |
 
-Root position/orientation, waist, legs, original actions and original SONIC tokens
-are unchanged. Arm joint velocities are recomputed from processed joint angles;
-link FK and world velocities are recomputed for the processed export. The video
-shows raw simulated motion and the processed pose replay side by side. The latter
-is offline pose playback, not a new physics rollout with constrained arms.
+The collector edits the resampled planner reference and computes joint velocities
+from the edited frames before constructing the encoder input. The generated token
+drives the decoder on that tick. `reference_qpos` records the planner pose before
+the edit. `encoder_arm_softening` in the summary identifies recordings that used
+this pipeline.
 
-Tokens remain the original action labels for the raw simulation. They are not
-newly encoded from the arm-processed motion. Both motions are retained explicitly.
+The offline export also applies the same arm-angle mapping to measured simulation
+states and recomputes arm velocities, link FK and world velocities. The paired
+physical rollout and tokens are `motion_50hz.npz` and `tokens_50hz.npz`.
+The optional `motion_arms_50hz.npz` contains the edited playback poses.
 
 ## Reproduce
 

@@ -10,7 +10,7 @@ The core code implements:
   terminal heading alignment, and at least 1.2 s of actual simulated standing.
 - Predictive terminal control and comparisons across ten different path shapes.
 - Aligned 50 Hz motion, state, action, and motion-token recording.
-- Offline arm softening, error reports, robot videos, and local HTML playback.
+- Pre-encoder arm softening, offline motion export, error reports, and local playback.
 
 The current controller backend is **SONIC**, installed separately as an external
 dependency. This repository contains our tracking and data tools plus a small
@@ -55,6 +55,9 @@ python -m trajectory_tracking.generate_routes --help
 Pass a generated JSON file using `collect --path-file <route.json>`. Collection
 uses 50 Hz control and 500 Hz physics. A 0.6 m/s command does not imply the robot
 achieves exactly that speed; reports use measured GT motion.
+
+Use `collect --skip-warmup` to begin path tracking with the normal speed ramp
+from the first tick.
 
 ## Replay external motion tokens
 

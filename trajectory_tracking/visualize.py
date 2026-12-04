@@ -131,7 +131,7 @@ def main():
             canvas=Image.fromarray(np.concatenate([frame,frame_export,panel],axis=1))
             draw=ImageDraw.Draw(canvas)
             draw.rectangle((8,8,630,45),fill=(245,245,245))
-            draw.text((18,18),'RAW SONIC simulation | original arms + original tokens',fill=(20,30,40))
+            draw.text((18,18),'SONIC simulation | simulated joints and aligned tokens',fill=(20,30,40))
             draw.rectangle((648,8,1270,45),fill=(245,245,245))
             draw.text((658,18),'OFFLINE arm export | clip + retain 20% | same root / legs',fill=(20,30,40))
             writer.append_data(np.asarray(canvas))
