@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 import numpy as np
-from trajectory_tracking.collect import DT, ORDER, PathTracker, PrecisionTracker, Sonic, sample
+from trajectory_tracking.collect import DT, ORDER, PathTracker, PrecisionTracker, NaturalTracker, Sonic, sample
 from trajectory_tracking.arm_export import soften,DEFAULT,ARM_JOINTS,LIMITS,RETAIN
 from trajectory_tracking.generate_routes import resample,corner,hairpin
 
@@ -137,6 +137,77 @@ class TrackerTests(unittest.TestCase):
         np.testing.assert_array_equal(sonic.encoder.run.call_args.args[1]['obs_dict'][0], observation)
         np.testing.assert_array_equal(reference, raw_plan[2])
         np.testing.assert_array_equal(sonic.plan, raw_plan)
+
+    def test_natural_tracker_preserves_initial_yaw_and_pivots_without_snap(self):
+        tracker = NaturalTracker(initial_yaw=np.pi, initial_xy=(0., 0.))
+        # Phase 1: segmented in-place turn (phase=4, mode=1), bounded to 35 deg per segment,
+        # with zero translation feedback at the origin.
+        v, h, mode, *_, phase = tracker.command(0.0, tracker.path[0], np.pi, np.zeros(2))
+        self.assertEqual((mode, phase), (1, 4))
+        self.assertAlmostEqual(v, 0.05)
+        np.testing.assert_allclose(tracker.turn_move_vec, [0., 0.], atol=1e-9)
+        delta_face = abs(np.arctan2(np.sin(tracker.facing_heading - np.pi), np.cos(tracker.facing_heading - np.pi)))
+        self.assertLessEqual(delta_face, np.deg2rad(35) + 1e-6)
+        # Displacing pelvis +X produces opposing -X drift feedback vector.
+        tracker.command(0.02, tracker.path[0] + np.array([0.08, 0.0]), np.pi, np.zeros(2))
+        self.assertLess(tracker.turn_move_vec[0], -0.5)
+        # Must NOT exit to walking at 2.0 deg yaw error (threshold is strictly < 1.5 deg).
+        for k in range(5):
+            _, _, m_hold, *_, p_hold = tracker.command(1.0 + k * DT, tracker.path[0], np.deg2rad(2.0), np.zeros(2))
+            self.assertEqual((m_hold, p_hold), (1, 4))
+        # Once yaw error stays < 1.5 deg for 3 consecutive ticks, exits cleanly to Phase 2 walking.
+        for k in range(2):
+            _, _, _, *_, p_wait = tracker.command(1.2 + k * DT, tracker.path[0], np.deg2rad(1.0), np.zeros(2))
+            self.assertEqual(p_wait, 4)
+        v2, _, mode2, *_, phase2 = tracker.command(1.2 + 2 * DT, tracker.path[0], np.deg2rad(1.0), np.zeros(2))
+        self.assertEqual((mode2, phase2), (1, 1))
+        self.assertGreaterEqual(v2, 0.45)
+        self.assertLess(tracker.turn_exit_yaw_error_deg, 1.5)
+
+    def test_natural_tracker_shape_turn_plan_lifts_swing_foot_and_applies_drift_feedback(self):
+        tracker = NaturalTracker(initial_yaw=np.pi, initial_xy=(0., 0.))
+        tracker.pos_filt = np.array([0.08, -0.05])
+        raw = np.tile(np.r_[0., 0., .788740, 0., 0., 0., 1., DEFAULT], (40, 1))
+        # Simulate SONIC initiating a left-leg swing around frames 15..28.
+        t_bell = np.sin(np.pi * np.clip((np.arange(40) - 12) / 18.0, 0., 1.)) ** 2
+        raw[:, 7 + 3] = 0.25 + 0.35 * t_bell
+        raw[:, 7 + 9] = 0.25
+        backup = raw.copy()
+        shaped = tracker.shape_turn_plan(raw, t_global=0.5, pos=np.array([0.08, -0.05]), actual_yaw=np.pi)
+        np.testing.assert_array_equal(raw, backup)
+        # Early swing enhancement lifts left knee higher & earlier while keeping ankle within limits.
+        self.assertGreater(shaped[:, 7 + 3].max(), raw[:, 7 + 3].max() + 0.15)
+        self.assertGreater(shaped[12, 7 + 3], raw[12, 7 + 3] + 0.05)
+        self.assertGreaterEqual(shaped[:, 7 + 4].min(), -0.80 - 1e-9)
+        self.assertLessEqual(shaped[:, 7 + 4].max(), 0.35 + 1e-9)
+        # Pelvis XY drift tilts the root quaternion slightly without corrupting unit norm.
+        np.testing.assert_allclose(np.linalg.norm(shaped[:, 3:7], axis=1), 1.0)
+        self.assertFalse(np.allclose(shaped[:, 3:7], raw[:, 3:7]))
+
+    def test_natural_tracker_shape_upright_plan_trims_pitch_without_mutating_input(self):
+        tracker = NaturalTracker(initial_yaw=0., initial_xy=(0., 0.))
+        raw = np.tile(np.r_[0., 0., .788740, 1., 0., 0., 0., DEFAULT], (20, 1))
+        raw[:, 20] = 0.1
+        backup = raw.copy()
+        out = tracker.shape_upright_plan(raw, speed=0.6, is_turn=False)
+        np.testing.assert_array_equal(raw, backup)
+        np.testing.assert_allclose(np.linalg.norm(out[:, 3:7], axis=1), 1.0)
+        # Positive forward pitch trim (+0.11 rad) tilts root +Y quaternion component positively.
+        self.assertGreater(out[0, 5], 0.04)
+        self.assertLess(abs(out[:, 20]).max(), 0.08)
+
+    def test_natural_tracker_virtually_extends_goal_tangent(self):
+        tracker = NaturalTracker(path_xy=resample(corner(1)))
+        tracker.last_s = tracker.s[-1] - 0.3
+        tracker.heading = tracker.goal_heading
+        tracker.facing_heading = tracker.goal_heading
+        # Near the goal with lateral offset, heading stays close to goal_heading (no last-second swerve).
+        pos = tracker.path[-1] - np.array([0.15, 0.30])
+        for k in range(50):
+            _, h, _, _, _, target, phase = tracker.command(20.0 + k * DT, pos, np.pi/2, np.array([0., 0.3]))
+        self.assertEqual(phase, 2)
+        self.assertGreater(target[1], tracker.path[-1, 1])
+        self.assertLess(abs(np.arctan2(np.sin(h - tracker.goal_heading), np.cos(h - tracker.goal_heading))), np.deg2rad(22))
 
     def test_quaternion_sampling_handles_sign_and_endpoint(self):
         f=np.zeros((2,36));f[0,3]=1;f[1,3]=-1
